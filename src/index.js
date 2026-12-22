@@ -1,8 +1,10 @@
-const VERSION = "0.4.2";
+const VERSION = "0.4.3";
 const BETTER = "https://api.betterlyrics.org";
 const LRCLIB = "https://lrclib.net";
 const OVH = "https://api.lyrics.ovh";
 const NETEASE = "https://music.163.com";
+const BINIMUM = "https://lyrics-api.binimum.org";
+const LYRICSPLUS = ["https://lyricsplus.binimum.org", "https://lyricsplus-seven.vercel.app", "https://lyricsplus.prjktla.workers.dev", "https://lyrics-plus-backend.vercel.app"];
 const CACHE_TTL = 5 * 60 * 1000;
 const CACHE_MAX = 150;
 const cache = new Map();
@@ -98,7 +100,7 @@ function parseQrc(raw) {
   const body = decode(attr ? attr[1] : raw).replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n"), out = [];
   for (const line of body.split(/\r?\n/)) {
     const h = line.match(/^\[(\d+),(\d+)\]/); if (!h) continue;
-    const rest = line.slice(h[0].length), re = /\((\d+),(\d+)\)/g, matches = [...rest.matchAll(re)], parts = [];
+    const rest = line.slice(h[0].length), re = /\((\d+),(\d+)(?:,\d+)?\)/g, matches = [...rest.matchAll(re)], parts = [];
     if (!matches.length) continue;
     const prefixLayout = matches[0].index > 0; let previousEnd = 0;
     for (let i = 0; i < matches.length; i++) {
@@ -114,6 +116,36 @@ function parseQrc(raw) {
     out.push(time(Number(h[1]) / 1000) + parts.map(x => wordTime(x.t) + x.content).join("").trim());
   }
   return out.length ? out.join("\n") : null;
+}
+function parseLyricsPlus(data) {
+  if (!data || !Array.isArray(data.lyrics) || !data.lyrics.length) return null;
+  const rows = [];
+  for (const line of data.lyrics) {
+    const start = Number(line.time);
+    if (!Number.isFinite(start) || !line.text) continue;
+    const pieces = Array.isArray(line.syllabus) ? line.syllabus : Array.isArray(line.syllables) ? line.syllables : null;
+    let body = "";
+    if (pieces?.length) {
+      for (const part of pieces) {
+        const t = Number(part.time);
+        if (!Number.isFinite(t) || part.text == null) continue;
+        body += `${wordTime(t / 1000)}${String(part.text)}`;
+      }
+    } else {
+      body = `${wordTime(start / 1000)}${String(line.text)}`;
+    }
+    if (body) rows.push({ start, body });
+  }
+  if (!rows.length) return null;
+  rows.sort((a,b) => a.start-b.start);
+  return rows.map(x => `${time(x.start/1000)}${x.body}`).join("\n");
+}
+function syncLevel(lyrics, fallback = "line") {
+  if (!lyrics) return "plain";
+  const count = (lyrics.match(/<\d{2}:\d{2}\.\d{2}>/g) || []).length;
+  if (count >= 12) return "syllable-or-word";
+  if (count > 0) return "word";
+  return fallback;
 }
 function norm(v = "") { return String(v).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\b(feat|ft)\.?\b.*$/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " "); }
 function similarity(a, b) {
@@ -166,21 +198,28 @@ function pick(results, requestedDuration = 0) {
   const evidence = item => {
     if (!requestedDuration) return 0;
     const status = item.details?.durationStatus || "unknown";
-    return status === "close" ? .09 : status === "minor-difference" ? .04 : status === "check-version" ? -.08 : status === "possible-version-mismatch" ? -.20 : 0;
+    return status === "close" ? .16 : status === "minor-difference" ? .07 : status === "check-version" ? -.08 : status === "possible-version-mismatch" ? -.20 : 0;
   };
-  // When a candidate has a verified duration close to the playing file,
-  // prefer it over a higher-granularity result whose edition is unknown.
-  return results.filter(Boolean).sort((a, b) => (b.match + evidence(b)) - (a.match + evidence(a)) || b.match - a.match || b.rank - a.rank)[0] || null;
+  const granularity = item => ({ syllable: 0.18, "syllable-or-word": 0.15, word: 0.12, line: 0.02, plain: -0.2 }[item.syncLevel] ?? (item.rank >= 5 ? .15 : item.rank >= 4 ? .12 : item.rank >= 3 ? .08 : item.rank >= 2 ? .02 : -.2));
+  return results.filter(Boolean).sort((a, b) => {
+    const av = a.match + evidence(a), bv = b.match + evidence(b);
+    // Do not sacrifice a materially better recording match for finer timestamps.
+    if (Math.abs(av-bv) > .16) return bv-av;
+    return (bv + granularity(b))-(av + granularity(a)) || b.match-a.match;
+  })[0] || null;
 }
 function variants(value) {
   const base = String(value || "").trim(); if (!base) return [];
   const cleaned = base.replace(/\s*\([^)]*\)|\s*\[[^\]]*\]/g, "").replace(/\s+-\s+(remaster(ed)?|live|radio edit|official video).*$/i, "").trim();
   const punctuation = base.replace(/[’‘]/g, "'").replace(/[–—]/g, "-");
-  return [...new Set([base, cleaned, punctuation].filter(Boolean))].slice(0, 3);
+  const noFeat = base.replace(/\s+(?:feat\.?|ft\.?|featuring)\s+.*$/i, "").trim();
+  const noBrackets = base.replace(/[()\[\]]/g, " ").replace(/\s+/g, " ").trim();
+  return [...new Set([base, cleaned, punctuation, noFeat, noBrackets].filter(Boolean))].slice(0, 5);
 }
 function artistVariants(value) {
   const s = String(value || "").trim(), first = s.split(/\s+(?:feat\.?|ft\.?|featuring)\s+|\s*[&,/]\s*/i)[0].trim();
-  return [...new Set([s, first].filter(Boolean))].slice(0, 2);
+  const primary = first.replace(/\s*\([^)]*\)/g, "").trim();
+  return [...new Set([s, first, primary].filter(Boolean))].slice(0, 3);
 }
 async function limited(tasks, max = 4) {
   const out = []; let next = 0;
@@ -191,12 +230,58 @@ async function limited(tasks, max = 4) {
 }
 async function better(path, q, format) {
   const provider = `Better Lyrics ${format.toUpperCase()}`;
-  const d = await get(makeUrl(BETTER, path, q));
-  if (!d) { record(provider, false); return null; }
-  const raw = format === "qrc" ? d.lyrics || d.qrc || "" : format === "ttml" ? d.ttml || d.lyrics || "" : d.lyrics || d.syncedLyrics || "";
-  const lyrics = format === "qrc" ? parseQrc(raw) : format === "ttml" ? parseTtml(raw) : parseLrc(raw);
-  record(provider, !!lyrics);
-  return lyrics ? { lyrics, rank: format === "qrc" ? 4 : format === "ttml" ? 3 : 2, source: provider, match: 1 } : null;
+  const attempts = [q, { ...q, al: "" }, { ...q, al: "", d: "" }];
+  for (const params of attempts) {
+    const d = await get(makeUrl(BETTER, path, params));
+    if (!d) continue;
+    const raw = format === "qrc" ? d.lyrics || d.qrc || "" : format === "ttml" ? d.ttml || d.lyrics || "" : d.lyrics || d.syncedLyrics || "";
+    const lyrics = format === "qrc" ? parseQrc(raw) : format === "ttml" ? parseTtml(raw) : parseLrc(raw);
+    if (lyrics) {
+      record(provider, true);
+      return { lyrics, rank: format === "ttml" ? 5 : format === "qrc" ? 4 : 2, syncLevel: format === "ttml" ? "syllable" : format === "qrc" ? "word" : "line", source: provider, match: 1 };
+    }
+  }
+  record(provider, false);
+  return null;
+}
+async function binimum(title, artist, album, duration, isrc) {
+  const params = isrc ? { isrc } : { track: title, artist, album, duration: duration || "" };
+  const d = await get(makeUrl(BINIMUM, "/", params), 6500);
+  const candidates = d?.results || [];
+  for (const item of candidates.slice(0, 3)) {
+    const lyricsUrl = item.lyricsUrl || item.lyrics_url;
+    if (!lyricsUrl) continue;
+    let u;
+    try { u = new URL(lyricsUrl); } catch { continue; }
+    if (u.protocol !== "https:" || u.hostname !== "lyrics-storage.binimum.org") continue;
+    const raw = await get(u.toString(), 6500);
+    const lyrics = typeof raw === "string" ? parseTtml(raw) : parseTtml(raw?.ttml || raw?.lyrics || "");
+    if (!lyrics) continue;
+    const candidate = { title: item.track || item.title || title, artist: item.artist || artist, duration: item.duration || duration };
+    const details = candidateDetails(candidate, title, artist, duration, isrc);
+    if (details.match < .66) continue;
+    record("BiniLyrics", true);
+    return { lyrics, rank: 5, syncLevel: /word/i.test(item.timingType || "") ? "word" : "syllable-or-word", source: "BiniLyrics", match: details.match, details };
+  }
+  record("BiniLyrics", false);
+  return null;
+}
+async function lyricsPlus(title, artist, album, duration, isrc) {
+  for (const base of LYRICSPLUS) {
+    const params = { title, artist, album, duration: duration || "", isrc, source: "apple,lyricsplus,spotify,qq,deezer" };
+    const d = await get(makeUrl(base, "/v2/lyrics/get", params), 6500);
+    if (!d || !Array.isArray(d.lyrics)) continue;
+    const lyrics = parseLyricsPlus(d);
+    if (!lyrics) continue;
+    const details = candidateDetails({ title: d.metadata?.title || title, artist: d.metadata?.artist || artist, duration: Number(d.metadata?.totalDuration ? seconds(d.metadata.totalDuration) : duration) }, title, artist, duration, isrc);
+    const match = details.match;
+    if (match < .66) continue;
+    const level = String(d.type || "").toLowerCase() === "word" ? "word" : "line";
+    record("LyricsPlus", true);
+    return { lyrics, rank: level === "word" ? 4 : 2, syncLevel: level, source: `LyricsPlus (${d.metadata?.source || "multi-source"})`, match, details };
+  }
+  record("LyricsPlus", false);
+  return null;
 }
 async function lrclib(title, artist, album, duration, isrc) {
   const d = await get(makeUrl(LRCLIB, "/api/get", { track_name: title, artist_name: artist, album_name: album, duration: duration || "" }));
@@ -231,9 +316,11 @@ async function netease(title, artist, duration, isrc) {
     return { item, details: candidateDetails(item, title, artist, duration, isrc), match: score(item, title, artist, duration, isrc) };
   }).filter(x => x.match >= .68).sort((a,b) => b.match-a.match).slice(0, 3);
   for (const c of candidates) {
-    const d = await get(makeUrl(NETEASE, "/api/song/lyric", { id: c.item.id, lv: 1, kv: 1, tv: -1 }), 4500, { referer: "https://music.163.com/" });
+    const d = await get(makeUrl(NETEASE, "/api/song/lyric", { id: c.item.id, lv: 1, kv: 1, tv: -1, yrc: 1 }), 5000, { referer: "https://music.163.com/" });
+    const rich = parseQrc(d?.yrc?.lyric || "");
+    if (rich) { record("NetEase", true); return { lyrics: rich, rank: 4, syncLevel: "word", source: "NetEase YRC", match: c.match, details: c.details }; }
     const synced = parseLrc(d?.lrc?.lyric || "");
-    if (synced) { record("NetEase", true); return { lyrics: synced, rank: 2, source: "NetEase", match: c.match, details: c.details }; }
+    if (synced) { record("NetEase", true); return { lyrics: synced, rank: 2, syncLevel: "line", source: "NetEase", match: c.match, details: c.details }; }
     if (d?.nolyric) continue;
   }
   record("NetEase", false); return null;
@@ -261,15 +348,19 @@ async function lookup(request) {
   const cached = cacheGet(key); if (cached) return json(cached, 200, 120);
   const titleList = variants(title), artists = artistVariants(artist), primaryArtist = artists[0];
   const tasks = [];
-  // Limit query fan-out: at most two title forms and two artist forms per provider.
+  // Query a bounded mix of title and credited-artist variants.
   for (const t of titleList.slice(0, 2)) {
-    tasks.push(() => better("/qq/getLyrics", { s: t, a: primaryArtist, al: album, d: duration || "", isrc }, "qrc"));
-    tasks.push(() => better("/getLyrics", { s: t, a: primaryArtist, al: album, d: duration || "", isrc }, "ttml"));
+    for (const a of artists.slice(0, 2)) {
+      tasks.push(() => better("/qq/getLyrics", { s: t, a, al: album, d: duration || "", isrc }, "qrc"));
+      tasks.push(() => better("/getLyrics", { s: t, a, al: album, d: duration || "", isrc }, "ttml"));
+    }
   }
   tasks.push(() => lrclib(titleList[0], primaryArtist, album, duration, isrc));
   tasks.push(() => netease(titleList[0], primaryArtist, duration, isrc));
+  tasks.push(() => binimum(titleList[0], primaryArtist, album, duration, isrc));
+  tasks.push(() => lyricsPlus(titleList[0], primaryArtist, album, duration, isrc));
   let results = await limited(tasks, 4), best = pick(results, duration);
-  if (!best || best.match < .68 || best.rank < 3) {
+  if (!best || best.match < .68 || !["syllable", "syllable-or-word", "word"].includes(best.syncLevel)) {
     const fallbackTasks = [
       () => better("/kugou/getLyrics", { s: titleList[0], a: primaryArtist, al: album, d: duration || "" }, "lrc"),
       () => lrclibSearch(titleList[0], primaryArtist, duration, isrc),
@@ -281,7 +372,7 @@ async function lookup(request) {
   const details = best.details || { durationStatus: "unknown", durationDelta: null, candidateDuration: null, isrcMatch: false };
   lastLookup = {
     at: new Date().toISOString(), requested: { title, artist, duration: duration || null, isrc: isrc || null },
-    selected: { provider: best.source, match: Number(best.match.toFixed(3)), timed: !!best.lyrics, timingFormat: best.rank >= 3 ? "word-level-or-enhanced" : best.lyrics ? "line-level" : "plain" },
+    selected: { provider: best.source, match: Number(best.match.toFixed(3)), timed: !!best.lyrics, timingFormat: best.syncLevel || (best.lyrics ? "line" : "plain"), syncLevel: best.syncLevel || "unknown" },
     comparison: details, offsetAppliedSeconds: 0,
     warning: details.durationStatus === "possible-version-mismatch" || details.durationStatus === "check-version"
       ? "La duración del candidato difiere de la reproducción; podría ser otra edición. No se aplicó ningún desplazamiento automático."
@@ -296,8 +387,8 @@ export default { async fetch(request) {
   if (request.method === "OPTIONS") return new Response(null, { headers });
   if (u.pathname === "/health") return json({ ok: true, service: "Qorvex Lyrics", version: VERSION }, 200, 60);
   if (u.pathname === "/manifest.json") return json({ id: "qorvex-lyrics", name: "Qorvex Lyrics", version: VERSION, description: "Multi-source synchronized lyrics provider", author: "VictorM810", resources: ["lyrics"] }, 200, 60);
-  if (u.pathname === "/diagnostics") return json({ service: "Qorvex Lyrics", version: VERSION, providers: stats, lastLookup, syncPolicy: { automaticOffset: false, durationCheck: true, note: "No se desplazan timestamps sin un punto de alineación fiable." }, cache: { entries: cache.size, ttlSeconds: CACHE_TTL / 1000 } }, 200, 0);
+  if (u.pathname === "/diagnostics") return json({ service: "Qorvex Lyrics", version: VERSION, providers: stats, lastLookup, availableProviders: ["Better Lyrics TTML", "Better Lyrics QQ", "Better Lyrics Kugou", "BiniLyrics", "LyricsPlus", "LRCLIB", "NetEase YRC/LRC", "lyrics.ovh"], syncPolicy: { automaticOffset: false, durationCheck: true, note: "No se desplazan timestamps sin un punto de alineación fiable." }, cache: { entries: cache.size, ttlSeconds: CACHE_TTL / 1000 } }, 200, 0);
   if (u.pathname === "/lyrics" && request.method === "GET") return lookup(request);
   return json({ error: "Not found" }, 404, 0);
 } };
-export { parseLrc, parseTtml, parseQrc, seconds, norm, similarity, score, candidateDetails, variants, artistVariants, pick };
+export { parseLrc, parseTtml, parseQrc, parseLyricsPlus, seconds, norm, similarity, score, candidateDetails, variants, artistVariants, pick, syncLevel };
