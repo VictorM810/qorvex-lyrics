@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { parseLrc, parseTtml, parseQrc, seconds, norm, similarity, score, candidateDetails, variants, artistVariants, pick } from "../src/index.js";
+import worker, { parseLrc, parseTtml, parseQrc, parseLyricsPlus, seconds, norm, similarity, score, candidateDetails, variants, artistVariants, pick } from "../src/index.js";
 
 test("seconds accepts TTML clock and unit values", () => {
   assert.equal(seconds("00:01:02.500"), 62.5); assert.equal(seconds("12.5s"), 12.5); assert.equal(seconds("250ms"), .25); assert.equal(seconds("01:60.00"), 120);
@@ -30,11 +30,11 @@ test("candidate scoring rejects wrong artist and penalizes large duration mismat
 });
 test("title and artist variants are bounded", () => { assert.ok(variants("Song (Live)").includes("Song")); assert.deepEqual(artistVariants("Artist feat. Guest"), ["Artist feat. Guest", "Artist"]); });
 test("malformed timed lyric input returns null", () => { assert.equal(parseTtml("<tt><body></body></tt>"), null); assert.equal(parseLrc("not timed lyrics"), null); assert.equal(parseQrc("not qrc"), null); });
-test("manifest, health and diagnostics report 0.4.2", async () => {
+test("manifest, health and diagnostics report 0.4.3", async () => {
   const m = await (await worker.fetch(new Request("https://qorvex.test/manifest.json"))).json();
   const h = await (await worker.fetch(new Request("https://qorvex.test/health"))).json();
   const d = await (await worker.fetch(new Request("https://qorvex.test/diagnostics"))).json();
-  assert.equal(m.version, "0.4.2"); assert.deepEqual(m.resources, ["lyrics"]); assert.equal(h.version, "0.4.2"); assert.equal(d.version, "0.4.2");
+  assert.equal(m.version, "0.4.3"); assert.deepEqual(m.resources, ["lyrics"]); assert.equal(h.version, "0.4.3"); assert.equal(d.version, "0.4.3");
   assert.equal(d.syncPolicy.automaticOffset, false);
 });
 test("lyrics endpoint validates required parameters", async () => {
@@ -47,4 +47,17 @@ test("selection prefers a duration-verified edition over unknown word timing", (
   const lineLevelVerified = { lyrics: "line", rank: 2, match: 1, source: "LRCLIB", details: { durationStatus: "close" } };
   assert.equal(pick([wordLevelUnknown, lineLevelVerified], 210).source, "LRCLIB");
   assert.equal(pick([wordLevelUnknown, lineLevelVerified], 0).source, "Better Lyrics QRC");
+});
+
+
+test("LyricsPlus converts word and syllable timestamps from milliseconds", () => {
+  const x = { type: "Word", lyrics: [{ time: 1000, duration: 900, text: "hello world", syllabus: [{ time: 1000, duration: 300, text: "hello " }, { time: 1300, duration: 600, text: "world" }] }] };
+  assert.equal(parseLyricsPlus(x), "[00:01.00]<00:01.00>hello <00:01.30>world");
+});
+test("LyricsPlus falls back to line start when word timing is absent", () => {
+  const x = { type: "Line", lyrics: [{ time: 2500, duration: 1000, text: "A lyric line" }] };
+  assert.equal(parseLyricsPlus(x), "[00:02.50]<00:02.50>A lyric line");
+});
+test("QRC parser accepts YRC tuples with an extra flag", () => {
+  assert.equal(parseQrc("[1000,1000](1000,400,0)hello (1400,600,0)world"), "[00:01.00]<00:01.00>hello <00:01.40>world");
 });
