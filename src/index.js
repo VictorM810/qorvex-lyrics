@@ -1,411 +1,277 @@
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const BETTER = "https://api.betterlyrics.org";
 const LRCLIB = "https://lrclib.net";
-const LYRICS_OVH = "https://api.lyrics.ovh";
+const OVH = "https://api.lyrics.ovh";
 
-const cors = {
+const headers = {
+  "content-type": "application/json; charset=utf-8",
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, OPTIONS",
-  "access-control-allow-headers": "Content-Type",
-  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store"
 };
 
-function reply(data, status = 200, cache = 120) {
+function json(data, status = 200, cache = 120) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      ...cors,
-      "cache-control": status === 200 ? `public, max-age=${cache}` : "no-store",
-    },
+    headers: { ...headers, "cache-control": status === 200 ? `public, max-age=${cache}` : "no-store" }
   });
 }
 
-function decodeEntities(value) {
-  return String(value || "")
-    .replace(/&amp;/g, "&").replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">").replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
+function decode(s = "") {
+  return String(s)
+    .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
     .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
     .replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
 }
 
-function cleanText(value) {
-  return decodeEntities(String(value || "").replace(/<[^>]*>/g, ""))
-    .replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
-}
-
-function parseSeconds(value) {
-  if (value == null || value === "") return null;
+function seconds(value) {
+  if (value == null) return null;
   const s = String(value).trim();
-  let m = s.match(/^(?:(\d+):)?(\d{1,2}):(\d{2}(?:\.\d+)?)$/);
-  if (m) return Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]);
-  m = s.match(/^([\d.]+)(ms|s)$/i);
-  if (m) return Number(m[1]) / (m[2].toLowerCase() === "ms" ? 1000 : 1);
-  return null;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  const p = s.split(":").map(Number);
+  if (p.some(Number.isNaN) || p.length < 2 || p.length > 3) return null;
+  // Normalize overlong seconds (for example 01:60.00) instead of emitting invalid LRC.
+  return p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + p[1];
 }
 
-function formatTime(seconds) {
-  const n = Math.max(0, Number(seconds) || 0);
-  const minutes = Math.floor(n / 60);
-  const raw = (n - minutes * 60).toFixed(3);
-  const [whole, decimals] = raw.split(".");
-  const fraction = decimals.replace(/0+$/, "");
-  return `${String(minutes).padStart(2, "0")}:${whole.padStart(2, "0")}${fraction ? `.${fraction}` : ""}`;
+function time(t) {
+  const n = Math.max(0, Number(t) || 0);
+  const m = Math.floor(n / 60);
+  const sec = (n - m * 60).toFixed(2).padStart(5, "0");
+  return `[${String(m).padStart(2, "0")}:${sec}]`;
+}
+function wordTime(t) {
+  const n = Math.max(0, Number(t) || 0);
+  const m = Math.floor(n / 60);
+  const sec = (n - m * 60).toFixed(2).padStart(5, "0");
+  return `<${String(m).padStart(2, "0")}:${sec}>`;
 }
 
-function stamp(seconds) { return `[${formatTime(seconds)}]`; }
-function inlineStamp(seconds) { return `<${formatTime(seconds)}>`; }
-
-function getAttr(tag, name) {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = String(tag).match(new RegExp(`\\b${escaped}\\s*=\\s*(["'])(.*?)\\1`, "i"));
-  return match?.[2] ?? null;
+function parseLrc(raw) {
+  if (typeof raw !== "string") return null;
+  const rows = [];
+  for (const line of raw.replace(/\r/g, "").split("\n")) {
+    const tags = [...line.matchAll(/\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]/g)];
+    if (!tags.length) continue;
+    const lyric = line.slice(tags.at(-1).index + tags.at(-1)[0].length).trim();
+    if (!lyric || /^\w+:.+$/.test(lyric)) continue;
+    for (const tag of tags) rows.push({ t: Number(tag[1]) * 60 + Number(tag[2]), lyric });
+  }
+  rows.sort((a, b) => a.t - b.t);
+  return rows.length ? rows.map(x => time(x.t) + x.lyric).join("\n") : null;
 }
 
-function parseTtml(ttml) {
-  if (typeof ttml !== "string" || !ttml) return null;
-  const paragraphs = ttml.match(/<p\b[\s\S]*?<\/p>/gi) || [];
-  const output = [];
-
-  for (const paragraph of paragraphs) {
-    const pTag = paragraph.match(/<p\b[^>]*>/i)?.[0] || "";
-    const pStart = parseSeconds(getAttr(pTag, "begin"));
-    const spans = paragraph.match(/<span\b[\s\S]*?<\/span>/gi) || [];
-    const pieces = [];
-
+function parseTtml(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  const paras = raw.match(/<p\b[\s\S]*?<\/p>/gi) || [];
+  const out = [];
+  for (const p of paras) {
+    const pTag = p.match(/<p\b[^>]*>/i)?.[0] || "";
+    const pBegin = pTag.match(/\bbegin=["']([^"']+)["']/i)?.[1];
+    const lineStart = seconds(pBegin);
+    const spans = p.match(/<span\b[^>]*>[\s\S]*?<\/span>/gi) || [];
+    const words = [];
     for (const span of spans) {
       const tag = span.match(/<span\b[^>]*>/i)?.[0] || "";
-      const start = parseSeconds(getAttr(tag, "begin"));
-      const inner = span.replace(/^<span\b[^>]*>/i, "").replace(/<\/span>$/i, "");
-      const text = decodeEntities(inner.replace(/<[^>]*>/g, ""));
-      if (start !== null && text.trim()) pieces.push({ start, text });
+      const begin = tag.match(/\bbegin=["']([^"']+)["']/i)?.[1];
+      const t = seconds(begin);
+      const content = decode(span.replace(/^<span\b[^>]*>/i, "").replace(/<\/span>$/i, "").replace(/<[^>]*>/g, "")).trim();
+      if (t !== null && content) words.push({ t, content });
     }
-
-    if (pieces.length) {
-      const lineStart = pStart ?? pieces[0].start;
-      output.push(stamp(lineStart) + pieces.map(piece => inlineStamp(piece.start) + piece.text).join(""));
+    words.sort((a, b) => a.t - b.t);
+    if (words.length) {
+      const start = lineStart ?? words[0].t;
+      out.push(time(start) + words.map(w => wordTime(w.t) + w.content).join(""));
     } else {
-      const text = cleanText(paragraph);
-      if (text && pStart !== null) output.push(stamp(pStart) + text);
+      const text = decode(p.replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+      if (text && lineStart !== null) out.push(time(lineStart) + text);
     }
   }
-  return output.length ? output.join("\n") : null;
+  return out.length ? out.join("\n") : null;
 }
 
-function parseLrc(value) {
-  if (typeof value !== "string" || !value.trim()) return null;
-  const rows = [];
-  for (const raw of value.replace(/\r/g, "").split("\n")) {
-    const line = raw.trim();
-    const matches = [...line.matchAll(/\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]/g)];
-    if (!matches.length) continue;
-    const text = line.slice(matches[matches.length - 1].index + matches[matches.length - 1][0].length).trim();
-    if (!text || /^\w+:.+$/.test(text)) continue;
-    for (const match of matches) {
-      const time = Number(match[1]) * 60 + Number(match[2]);
-      rows.push({ time, text });
-    }
-  }
-  rows.sort((a, b) => a.time - b.time);
-  return rows.length ? rows.map(row => stamp(row.time) + row.text).join("\n") : null;
-}
-
-function parseQrc(xml) {
-  if (typeof xml !== "string" || !xml.trim()) return null;
-
-  // QRC is stored in the LyricContent XML attribute. Decode only after extracting it.
-  const attribute = xml.match(/\bLyricContent="([\s\S]*?)"\s*\/?>/i);
-  let body = attribute ? attribute[1] : xml;
-  body = decodeEntities(body).replace(/\r/g, "");
-  const rows = [];
-
-  for (const raw of body.split("\n")) {
-    const line = raw.trim();
-    const header = line.match(/^\[(\d+),(\d+)\]/);
-    if (!header) continue;
-
-    const rest = line.slice(header[0].length);
+function parseQrc(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  const attr = raw.match(/\bLyricContent="([\s\S]*?)"\s*\/?>/i);
+  const body = decode(attr ? attr[1] : raw);
+  const out = [];
+  for (const line of body.split(/\r?\n/)) {
+    const h = line.match(/^\[(\d+),(\d+)\]/);
+    if (!h) continue;
+    const rest = line.slice(h[0].length);
     const tokens = [...rest.matchAll(/\((\d+),(\d+)\)/g)];
     if (!tokens.length) continue;
-
     const parts = [];
-    let cursor = 0;
-    for (const token of tokens) {
-      const text = rest.slice(cursor, token.index);
-      const start = Number(token[1]) / 1000;
-      if (text) parts.push({ text, start });
-      cursor = token.index + token[0].length;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      const start = token.index + token[0].length;
+      const end = i + 1 < tokens.length ? tokens[i + 1].index : rest.length;
+      const text = rest.slice(start, end);
+      const t = Number(token[1]) / 1000;
+      if (text.trim()) parts.push({ t, text });
     }
-    const trailing = rest.slice(cursor);
-    if (trailing && parts.length) parts[parts.length - 1].text += trailing;
-    const fullText = parts.map(part => part.text).join("").trim();
-
-    // QQ often prepends title and credits as timed lines; omit these.
-    if (!fullText || /^(lyrics by|composed by|arranged by|producer|作词|作曲|编曲|制作人)\s*[:：]/i.test(fullText)) continue;
-    if (/^(lyrics by|composed by|arranged by|producer)\b/i.test(fullText)) continue;
-
-    const start = Number(header[1]) / 1000;
-    rows.push(stamp(start) + parts.map(part => inlineStamp(part.start) + part.text).join(""));
+    if (!parts.length) continue;
+    const full = parts.map(p => p.text).join("").trim();
+    if (!full || /^(lyrics by|composed by|arranged by|producer|作词|作曲|编曲|制作人)\s*[:：]/i.test(full)) continue;
+    out.push(time(Number(h[1]) / 1000) + parts.map(p => wordTime(p.t) + p.text).join(""));
   }
-  return rows.length ? rows.join("\n") : null;
+  return out.length ? out.join("\n") : null;
 }
 
-function unquoteYaml(value) {
-  const s = String(value || "").trim();
-  if (s.startsWith('"') && s.endsWith('"')) {
-    try { return JSON.parse(s); } catch (_) { return s.slice(1, -1); }
-  }
-  if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
-  return s.replace(/\s+#.*$/, "").trim();
-}
-
-function parseLyricsfileYaml(yaml) {
-  if (typeof yaml !== "string" || !yaml.includes("lines:")) return null;
-  const lines = yaml.replace(/\r/g, "").split("\n");
-  const parsed = [];
-  let current = null;
-  let inWords = false;
-  let currentWord = null;
-
-  for (const line of lines) {
-    let m;
-    if ((m = line.match(/^  -\s+text:\s*(.*)$/))) {
-      if (current) parsed.push(current);
-      current = { text: unquoteYaml(m[1]), start: null, words: [] };
-      inWords = false;
-      currentWord = null;
-      continue;
-    }
-    if (!current) continue;
-    if (/^    words:\s*$/.test(line)) {
-      inWords = true;
-      currentWord = null;
-      continue;
-    }
-    if (inWords && (m = line.match(/^      -\s+text:\s*(.*)$/))) {
-      currentWord = { text: unquoteYaml(m[1]), start: null };
-      current.words.push(currentWord);
-      continue;
-    }
-    if (inWords && currentWord && (m = line.match(/^        start_ms:\s*(\d+)/))) {
-      currentWord.start = Number(m[1]) / 1000;
-      continue;
-    }
-    if (!inWords && (m = line.match(/^    start_ms:\s*(\d+)/))) {
-      current.start = Number(m[1]) / 1000;
-    }
-  }
-  if (current) parsed.push(current);
-
-  const output = [];
-  for (const line of parsed) {
-    const timedWords = line.words.filter(word => word.start !== null && word.text);
-    if (timedWords.length) {
-      const start = line.start ?? timedWords[0].start;
-      output.push(stamp(start) + timedWords.map(word => inlineStamp(word.start) + word.text).join(""));
-    } else if (line.start !== null && line.text) {
-      output.push(stamp(line.start) + line.text);
-    }
-  }
-  return output.length ? output.join("\n") : null;
-}
-
-function normalize(value) {
-  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+function norm(s = "") {
+  return String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     .toLowerCase().replace(/\b(feat|ft)\.?\b.*$/g, "")
     .replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
 }
-
 function similarity(a, b) {
-  const aa = normalize(a), bb = normalize(b);
-  if (!aa || !bb) return 0;
-  if (aa === bb) return 1;
-  if (aa.includes(bb) || bb.includes(aa)) return 0.88;
-  const A = new Set(aa.split(" ")), B = new Set(bb.split(" "));
-  const intersection = [...A].filter(word => B.has(word)).length;
-  return intersection / Math.max(A.size, B.size, 1);
+  const x = norm(a), y = norm(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  if (x.includes(y) || y.includes(x)) return 0.88;
+  const A = new Set(x.split(" ")), B = new Set(y.split(" "));
+  return [...A].filter(v => B.has(v)).length / Math.max(A.size, B.size, 1);
 }
-
-function matchScore(record, title, artist, duration) {
-  const titleScore = similarity(record.trackName || record.name || "", title);
-  const artistScore = similarity(record.artistName || "", artist.split(",")[0]);
-  let score = titleScore * 0.62 + artistScore * 0.38;
-  if (duration > 0 && Number(record.duration) > 0) {
-    const delta = Math.abs(Number(record.duration) - duration);
-    score += delta <= 2 ? 0.12 : delta <= 6 ? 0.07 : delta <= 15 ? 0.02 : -0.18;
+function score(item, title, artist, duration) {
+  const t = similarity(item.trackName || item.name || item.title || "", title);
+  const a = similarity(item.artistName || item.artist || "", artist.split(",")[0]);
+  let s = t * 0.62 + a * 0.38;
+  if (duration && Number(item.duration) > 0) {
+    const d = Math.abs(Number(item.duration) - duration);
+    s += d <= 2 ? 0.12 : d <= 6 ? 0.07 : d <= 15 ? 0.02 : -0.18;
   }
-  return Math.max(0, Math.min(1, score));
+  return Math.max(0, Math.min(1, s));
 }
 
-async function fetchJson(url, timeout = 6500) {
+async function get(url, ms = 7500) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const timer = setTimeout(() => controller.abort(), ms);
   try {
-    const response = await fetch(url, {
+    const r = await fetch(url, {
       headers: {
-        accept: "application/json",
-        "user-agent": `Qorvex-Lyrics/${VERSION} (https://github.com/VictorM810/qorvex-lyrics)`,
-        "x-user-agent": `Qorvex-Lyrics/${VERSION}`,
+        "accept": "application/json",
+        "user-agent": `Mochy Qorvex-Lyrics/${VERSION}`,
+        "x-user-agent": `Qorvex-Lyrics/${VERSION}`
       },
-      signal: controller.signal,
+      signal: controller.signal
     });
-    if (!response.ok) return null;
-    return await response.json();
-  } catch (_) {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+    if (!r.ok) return null;
+    return await r.json();
+  } catch { return null; }
+  finally { clearTimeout(timer); }
+}
+function url(base, path, params) {
+  const u = new URL(path, base);
+  for (const [k, v] of Object.entries(params)) if (v !== "" && v != null) u.searchParams.set(k, String(v));
+  return u.toString();
+}
+function pickTimed(results) {
+  return results.filter(Boolean).sort((a, b) => b.rank - a.rank)[0] || null;
 }
 
-function makeUrl(base, path, params) {
-  const url = new URL(path, base);
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== "" && value != null) url.searchParams.set(key, String(value));
+async function better(path, q, type) {
+  const d = await get(url(BETTER, path, q), 6500);
+  if (!d) return null;
+  if (type === "qrc") {
+    const lyrics = parseQrc(d.lyrics || d.qrc || "");
+    return lyrics ? { lyrics, rank: 4, source: "Better Lyrics QQ" } : null;
   }
-  return url.toString();
+  if (type === "ttml") {
+    const lyrics = parseTtml(d.ttml || d.lyrics || "");
+    return lyrics ? { lyrics, rank: 3, source: "Better Lyrics TTML" } : null;
+  }
+  const lyrics = parseLrc(d.lyrics || d.syncedLyrics || "");
+  return lyrics ? { lyrics, rank: 2, source: "Better Lyrics Kugou" } : null;
 }
 
-function result(syncedLyrics, source, level, score = 0.7, plainLyrics = null) {
-  if (syncedLyrics) return { syncedLyrics, source, level, score };
-  if (plainLyrics) return { plainLyrics, source, level: "plain", score };
+async function lrclib(title, artist, album, duration) {
+  const d = await get(url(LRCLIB, "/api/get", {
+    track_name: title, artist_name: artist, album_name: album, duration: duration || ""
+  }), 6500);
+  if (!d || d.instrumental || score(d, title, artist, duration) < 0.58) return null;
+  const synced = parseLrc(d.syncedLyrics || "");
+  if (synced) return { lyrics: synced, rank: 2, source: "LRCLIB" };
+  if (typeof d.plainLyrics === "string" && d.plainLyrics.trim())
+    return { plain: d.plainLyrics.trim(), rank: 1, source: "LRCLIB" };
   return null;
 }
 
-async function getBetterLyrics(path, params, timeout = 6000) {
-  const data = await fetchJson(makeUrl(BETTER, path, params), timeout);
-  if (!data) return null;
-  if (path.includes("/qq/")) {
-    const qrc = parseQrc(data.lyrics || "");
-    return result(qrc, "Better Lyrics · QQ", "word", 0.94);
-  }
-  if (path.includes("/kugou/")) {
-    const lrc = parseLrc(data.lyrics || data.syncedLyrics || "");
-    return result(lrc, "Better Lyrics · Kugou", "line", 0.72);
-  }
-  const ttml = parseTtml(data.ttml || data.lyrics || "");
-  return result(ttml, "Better Lyrics · TTML", "syllable", Number(data.score) || 0.88);
-}
-
-async function getLrclib(title, artist, album, duration, timeout = 6000) {
-  const url = makeUrl(LRCLIB, "/api/get", {
-    track_name: title, artist_name: artist, album_name: album, duration: duration || "",
-  });
-  const record = await fetchJson(url, timeout);
-  if (!record || record.instrumental) return null;
-  const score = matchScore(record, title, artist, duration);
-  if (score < 0.58) return null;
-
-  const wordTimed = parseLyricsfileYaml(record.lyricsfile || "");
-  if (wordTimed) return result(wordTimed, "LRCLIB · Lyricsfile", "word", score + 0.08, record.plainLyrics);
-  const lrc = parseLrc(record.syncedLyrics || "");
-  if (lrc) return result(lrc, "LRCLIB", "line", score, record.plainLyrics);
-  if (record.plainLyrics) return result(null, "LRCLIB", "plain", score, record.plainLyrics);
-  return null;
-}
-
-async function searchLrclib(title, artist, duration, timeout = 6500) {
-  const data = await fetchJson(makeUrl(LRCLIB, "/api/search", {
-    track_name: title, artist_name: artist,
-  }), timeout);
-  if (!Array.isArray(data)) return null;
-
-  const candidates = data
-    .filter(item => !item.instrumental)
-    .map(item => ({ item, score: matchScore(item, title, artist, duration) }))
-    .filter(entry => entry.score >= 0.62)
-    .sort((a, b) => b.score - a.score);
-
-  for (const candidate of candidates.slice(0, 3)) {
-    const record = await fetchJson(`${LRCLIB}/api/get/${encodeURIComponent(candidate.item.id)}`, timeout);
-    if (!record || record.instrumental) continue;
-    const wordTimed = parseLyricsfileYaml(record.lyricsfile || "");
-    if (wordTimed) return result(wordTimed, "LRCLIB · Lyricsfile", "word", candidate.score + 0.08, record.plainLyrics);
-    const lrc = parseLrc(record.syncedLyrics || "");
-    if (lrc) return result(lrc, "LRCLIB", "line", candidate.score, record.plainLyrics);
-    if (record.plainLyrics) return result(null, "LRCLIB", "plain", candidate.score, record.plainLyrics);
+async function lrclibSearch(title, artist, duration) {
+  const list = await get(url(LRCLIB, "/api/search", { track_name: title, artist_name: artist }), 5000);
+  if (!Array.isArray(list)) return null;
+  const candidates = list.filter(x => !x.instrumental)
+    .map(item => ({ item, s: score(item, title, artist, duration) }))
+    .filter(x => x.s >= 0.62).sort((a, b) => b.s - a.s).slice(0, 3);
+  for (const c of candidates) {
+    const d = await get(`${LRCLIB}/api/get/${encodeURIComponent(c.item.id)}`, 3500);
+    if (!d || d.instrumental) continue;
+    const synced = parseLrc(d.syncedLyrics || "");
+    if (synced) return { lyrics: synced, rank: 2, source: "LRCLIB search" };
+    if (d.plainLyrics) return { plain: d.plainLyrics, rank: 1, source: "LRCLIB search" };
   }
   return null;
 }
 
-async function getLyricsOvh(title, artist, timeout = 6000) {
-  const url = `${LYRICS_OVH}/v1/${encodeURIComponent(artist.split(",")[0].trim())}/${encodeURIComponent(title)}`;
-  const data = await fetchJson(url, timeout);
-  const lyrics = typeof data?.lyrics === "string" ? data.lyrics.trim() : "";
-  return lyrics ? result(null, "lyrics.ovh", "plain", 0.45, lyrics) : null;
+async function ovh(title, artist) {
+  const a = encodeURIComponent(artist.split(",")[0].trim());
+  const t = encodeURIComponent(title);
+  const d = await get(`${OVH}/v1/${a}/${t}`, 5000);
+  return d?.lyrics?.trim() ? { plain: d.lyrics.trim(), rank: 1, source: "lyrics.ovh" } : null;
 }
 
-const LEVEL = { word: 4, syllable: 3, line: 2, plain: 1 };
+async function lookup(request) {
+  const p = new URL(request.url).searchParams;
+  const title = (p.get("title") || "").trim();
+  const artist = (p.get("artist") || "").trim();
+  const album = (p.get("album") || "").trim();
+  const duration = Math.max(0, Number(p.get("duration") || 0));
+  const isrc = (p.get("isrc") || "").trim();
+  if (!title || !artist) return json({ error: "title and artist are required" }, 400, 0);
 
-function chooseBest(candidates) {
-  return candidates.filter(Boolean).sort((a, b) =>
-    (LEVEL[b.level] - LEVEL[a.level]) ||
-    (b.score - a.score) ||
-    (b.syncedLyrics?.length || b.plainLyrics?.length || 0) - (a.syncedLyrics?.length || a.plainLyrics?.length || 0)
-  )[0] || null;
+  const q = { s: title, a: artist, al: album, d: duration || "", isrc };
+  // Stay comfortably below Mochy's 12-second timeout.
+  const deadline = new Promise(resolve => setTimeout(() => resolve(null), 10500));
+  const work = (async () => {
+    const first = await Promise.all([
+      better("/qq/getLyrics", q, "qrc"),
+      better("/getLyrics", q, "ttml"),
+      lrclib(title, artist, album, duration)
+    ]);
+    let best = pickTimed(first);
+    if (!best || best.rank < 3) {
+      const second = await Promise.all([
+        better("/kugou/getLyrics", q, "lrc"),
+        lrclibSearch(title, artist, duration),
+        ovh(title, artist)
+      ]);
+      best = pickTimed([...first, ...second]);
+    }
+    return best;
+  })();
+  const best = await Promise.race([work, deadline]);
+  if (!best) return json({}, 404, 0);
+  return best.lyrics
+    ? json({ syncedLyrics: best.lyrics }, 200, 120)
+    : json({ plainLyrics: best.plain }, 200, 120);
 }
 
-async function lookup(url) {
-  const params = new URL(url).searchParams;
-  const title = (params.get("title") || "").trim();
-  const artist = (params.get("artist") || "").trim();
-  const album = (params.get("album") || "").trim();
-  const duration = Math.max(0, Math.round(Number(params.get("duration") || 0)));
-  if (!title || !artist) return reply({ error: "title and artist are required" }, 400, 0);
-
-  const query = { s: title, a: artist, al: album, d: duration || "" };
-
-  // Fast stage: parallel requests. Mochy has a 20-second provider timeout;
-  // keep our own stages bounded so built-in sources can still compete.
-  const fast = await Promise.all([
-    getBetterLyrics("/qq/getLyrics", query, 6500),
-    getBetterLyrics("/getLyrics", query, 6500),
-    getLrclib(title, artist, album, duration, 6500),
-  ]);
-
-  const fastBest = chooseBest(fast);
-  if (fastBest && (LEVEL[fastBest.level] >= 3 || fastBest.score >= 0.82)) {
-    return reply({ ...(fastBest.syncedLyrics ? { syncedLyrics: fastBest.syncedLyrics } : { plainLyrics: fastBest.plainLyrics }) }, 180);
-  }
-
-  // Deep fallback: broader line-synced and plain-text catalogs.
-  const deep = await Promise.all([
-    getBetterLyrics("/kugou/getLyrics", query, 5500),
-    searchLrclib(title, artist, duration, 5500),
-    getLyricsOvh(title, artist, 5500),
-  ]);
-  const best = chooseBest([...fast, ...deep]);
-  if (!best) return reply({ error: "No lyrics found" }, 404, 0);
-
-  return reply({
-    ...(best.syncedLyrics ? { syncedLyrics: best.syncedLyrics } : { plainLyrics: best.plainLyrics }),
-  }, 180);
-}
 
 export default {
   async fetch(request) {
-    const url = new URL(request.url);
-    if (request.method === "OPTIONS") return new Response(null, { headers: cors });
-    if (url.pathname === "/health") return reply({ ok: true, service: "Qorvex Lyrics", version: VERSION }, 200, 60);
-    if (url.pathname === "/manifest.json") {
-      return reply({
-        id: "qorvex-lyrics",
-        name: "Qorvex Lyrics",
-        version: VERSION,
-        description: "Multi-source lyrics with word, syllable and line timing",
-        author: "VictorM810",
-        resources: ["lyrics"],
-      }, 200, 300);
-    }
-    if (url.pathname === "/lyrics" && request.method === "GET") return lookup(request.url);
-    return reply({ error: "Not found" }, 404, 0);
-  },
+    const u = new URL(request.url);
+    if (request.method === "OPTIONS") return new Response(null, { headers });
+    if (u.pathname === "/health") return json({ ok: true, service: "Qorvex Lyrics", version: VERSION }, 200, 60);
+    if (u.pathname === "/manifest.json") return json({
+      id: "qorvex-lyrics",
+      name: "Qorvex Lyrics",
+      version: VERSION,
+      description: "Multi-source lyrics provider with word, syllable and line timing",
+      author: "VictorM810",
+      resources: ["lyrics"]
+    }, 200, 60);
+    if (u.pathname === "/lyrics" && request.method === "GET") return lookup(request);
+    return json({ error: "Not found" }, 404, 0);
+  }
 };
 
-export {
-  parseQrc,
-  parseTtml,
-  parseLrc,
-  parseLyricsfileYaml,
-  chooseBest,
-};
+export { parseLrc, parseTtml, parseQrc, seconds };
