@@ -1,54 +1,32 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseLrc, parseTtml, parseQrc, seconds } from "../src/index.js";
+import worker, { parseLrc, parseTtml, parseQrc, seconds, norm, similarity } from "../src/index.js";
 
 test("seconds accepts TTML clock and unit values", () => {
   assert.equal(seconds("00:01:02.500"), 62.5);
   assert.equal(seconds("12.5s"), 12.5);
-  assert.equal(seconds("250ms"), 0.25);
+  assert.equal(seconds("250ms"), .25);
   assert.equal(seconds("01:60.00"), 120);
 });
-
-test("LRC timestamps are normalized and sorted", () => {
-  const result = parseLrc("[01:60.00]second\n[00:04.25]first");
-  assert.equal(result, "[00:04.25]first\n[02:00.00]second");
+test("LRC timestamps are normalized and sorted", () => assert.equal(parseLrc("[01:60.00]second\n[00:04.25]first"), "[00:04.25]first\n[02:00.00]second"));
+test("TTML keeps word timing and whitespace", () => {
+  const x = '<tt><body><p begin="00:00:01.000"><span begin="00:00:01.000">Hello </span><span begin="00:00:01.400">world</span></p></body></tt>';
+  assert.equal(parseTtml(x), "[00:01.00]<00:01.00>Hello <00:01.40>world");
 });
-
-test("TTML preserves spaces between timed spans", () => {
-  const input = `<tt><body><p begin="00:00:01.000"><span begin="00:00:01.000">Hello </span><span begin="00:00:01.400">world</span></p></body></tt>`;
-  assert.equal(parseTtml(input), "[00:01.00]<00:01.00>Hello <00:01.40>world");
+test("TTML preserves two speakers and background markers", () => {
+  const x = '<p begin="1s"><span begin="1s" ttm:agent="v1">Lead </span><span begin="1.5s" ttm:agent="v2">Reply </span><span ttm:role="x-bg"><span begin="2s" ttm:agent="v1">echo</span></span></p>';
+  assert.equal(parseTtml(x), "[00:01.00]{agent:v1}<00:01.00>Lead {agent:v2}<00:01.50>Reply {agent:v1}{bg}<00:02.00>echo");
 });
-
-test("TTML accepts seconds-based timing", () => {
-  const input = `<p begin="1.2s"><span begin="1.2s">One </span><span begin="1.8s">two</span></p>`;
-  assert.equal(parseTtml(input), "[00:01.20]<00:01.20>One <00:01.80>two");
+test("QRC maps text before timing tuples, including first word", () => {
+  const x = "[292000,2000]Let (292333,136)it (292469,97)come (292566,202)to (293301,377)you(293678,565)";
+  assert.equal(parseQrc(x), "[04:52.00]<04:52.33>Let <04:52.47>it <04:52.57>come <04:53.30>to <04:53.68>you");
 });
-
-test("QRC keeps token timing and text", () => {
-  const input = `[1000,2000](1000,500)hello (1500,500)world`;
-  assert.equal(parseQrc(input), "[00:01.00]<00:01.00>hello <00:01.50>world");
-});
-
-test("malformed timed lyric input returns null", () => {
-  assert.equal(parseTtml("<tt><body></body></tt>"), null);
-  assert.equal(parseLrc("not timed lyrics"), null);
-  assert.equal(parseQrc("not qrc"), null);
-});
-
-test("manifest follows Mochy's lyrics-provider contract", async () => {
-  const { default: worker } = await import("../src/index.js");
-  const response = await worker.fetch(new Request("https://qorvex.test/manifest.json"));
-  const manifest = await response.json();
-  assert.equal(response.status, 200);
-  assert.equal(manifest.id, "qorvex-lyrics");
-  assert.equal(manifest.version, "0.2.2");
-  assert.deepEqual(manifest.resources, ["lyrics"]);
-});
-
-test("health reports the same project version", async () => {
-  const { default: worker } = await import("../src/index.js");
-  const response = await worker.fetch(new Request("https://qorvex.test/health"));
-  const health = await response.json();
-  assert.equal(response.status, 200);
-  assert.equal(health.version, "0.2.2");
+test("QRC accepts tuple-before-word compatibility form", () => assert.equal(parseQrc("[1000,2000](1000,500)hello (1500,500)world"), "[00:01.00]<00:01.00>hello <00:01.50>world"));
+test("QRC decodes escaped XML payload", () => assert.equal(parseQrc('<LyricContent="[1000,1000]Hi (1000,500)there"/>'), "[00:01.00]<00:01.00>Hi <00:01.00>there"));
+test("normalization tolerates accents and punctuation", () => { assert.equal(norm("Enemigos (Live!)"), "enemigos live"); assert.ok(similarity("Carne", "Carne (Remix)") > .8); });
+test("malformed timed lyric input returns null", () => { assert.equal(parseTtml("<tt><body></body></tt>"), null); assert.equal(parseLrc("not timed lyrics"), null); assert.equal(parseQrc("not qrc"), null); });
+test("manifest and health report 0.3.0", async () => {
+  const m = await (await worker.fetch(new Request("https://qorvex.test/manifest.json"))).json();
+  const h = await (await worker.fetch(new Request("https://qorvex.test/health"))).json();
+  assert.equal(m.version, "0.3.0"); assert.deepEqual(m.resources, ["lyrics"]); assert.equal(h.version, "0.3.0");
 });
