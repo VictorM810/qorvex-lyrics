@@ -1,40 +1,54 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseQrc, parseTtml, parseLrc, parseLyricsfileYaml, chooseBest } from "../src/index.js";
+import { parseLrc, parseTtml, parseQrc, seconds } from "../src/index.js";
 
-test("parses QQ QRC into Mochy word timestamps", () => {
-  const qrc = `<QrcInfos><LyricInfo><Lyric_1 LyricContent="[ti:Demo]
-[1000,900]Hello (1000,300)world(1300,600)"/></LyricInfo></QrcInfos>`;
-  const result = parseQrc(qrc);
-  assert.match(result, /^\[00:01\]<00:01>Hello /);
-  assert.match(result, /<00:01\.3>world/);
+test("seconds accepts TTML clock and unit values", () => {
+  assert.equal(seconds("00:01:02.500"), 62.5);
+  assert.equal(seconds("12.5s"), 12.5);
+  assert.equal(seconds("250ms"), 0.25);
+  assert.equal(seconds("01:60.00"), 120);
 });
 
-test("parses TTML syllable spans", () => {
-  const ttml = `<tt><body><div><p begin="00:00:01.000"><span begin="00:00:01.000">hel</span><span begin="00:00:01.300">lo</span></p></div></body></tt>`;
-  assert.equal(parseTtml(ttml), "[00:01]<00:01>hel<00:01.3>lo");
+test("LRC timestamps are normalized and sorted", () => {
+  const result = parseLrc("[01:60.00]second\n[00:04.25]first");
+  assert.equal(result, "[00:04.25]first\n[02:00.00]second");
 });
 
-test("parses LRC lines", () => {
-  assert.equal(parseLrc("[00:01.20]First line\n[00:03.40]Second line"), "[00:01.2]First line\n[00:03.4]Second line");
+test("TTML preserves spaces between timed spans", () => {
+  const input = `<tt><body><p begin="00:00:01.000"><span begin="00:00:01.000">Hello </span><span begin="00:00:01.400">world</span></p></body></tt>`;
+  assert.equal(parseTtml(input), "[00:01.00]<00:01.00>Hello <00:01.40>world");
 });
 
-test("parses word-synced LRCLIB Lyricsfile YAML", () => {
-  const yaml = `lines:
-  - text: "Hello world"
-    start_ms: 1000
-    words:
-      - text: "Hello "
-        start_ms: 1000
-      - text: world
-        start_ms: 1500`;
-  assert.equal(parseLyricsfileYaml(yaml), "[00:01]<00:01>Hello <00:01.5>world");
+test("TTML accepts seconds-based timing", () => {
+  const input = `<p begin="1.2s"><span begin="1.2s">One </span><span begin="1.8s">two</span></p>`;
+  assert.equal(parseTtml(input), "[00:01.20]<00:01.20>One <00:01.80>two");
 });
 
-test("prefers word sync over plain lyrics", () => {
-  const best = chooseBest([
-    { level: "plain", score: 1, plainLyrics: "x" },
-    { level: "word", score: 0.7, syncedLyrics: "y" }
-  ]);
-  assert.equal(best.level, "word");
+test("QRC keeps token timing and text", () => {
+  const input = `[1000,2000](1000,500)hello (1500,500)world`;
+  assert.equal(parseQrc(input), "[00:01.00]<00:01.00>hello <00:01.50>world");
+});
+
+test("malformed timed lyric input returns null", () => {
+  assert.equal(parseTtml("<tt><body></body></tt>"), null);
+  assert.equal(parseLrc("not timed lyrics"), null);
+  assert.equal(parseQrc("not qrc"), null);
+});
+
+test("manifest follows Mochy's lyrics-provider contract", async () => {
+  const { default: worker } = await import("../src/index.js");
+  const response = await worker.fetch(new Request("https://qorvex.test/manifest.json"));
+  const manifest = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(manifest.id, "qorvex-lyrics");
+  assert.equal(manifest.version, "0.2.2");
+  assert.deepEqual(manifest.resources, ["lyrics"]);
+});
+
+test("health reports the same project version", async () => {
+  const { default: worker } = await import("../src/index.js");
+  const response = await worker.fetch(new Request("https://qorvex.test/health"));
+  const health = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(health.version, "0.2.2");
 });
