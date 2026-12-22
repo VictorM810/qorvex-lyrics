@@ -1,56 +1,34 @@
-# Qorvex Lyrics 0.2.0
+# Qorvex Lyrics 0.2.1
 
-A Cloudflare Worker lyrics provider built for Mochy.
+Cloudflare Worker lyrics provider for Mochy 10.4+.
 
-## Mochy compatibility
-
-The Worker exposes the exact web lyrics-provider contract:
-
-- `GET /manifest.json` returns `resources: ["lyrics"]`.
+## Mochy contract
+- `GET /manifest.json` declares `resources: ["lyrics"]`.
 - `GET /lyrics?title=&artist=&album=&duration=&isrc=` returns `syncedLyrics` or `plainLyrics`.
-- Unknown tracks return HTTP 404.
+- Missing tracks return HTTP 404 with `{}`.
+- Word timestamps are passed through only when an upstream source provides them; plain text is never given invented timing.
 
-Add this base URL in Mochy 10.4.0:
+## Sources
+- Better Lyrics QQ/QRC (word timing where supplied)
+- Better Lyrics TTML (fine-grained timing where supplied)
+- LRCLIB (line-synced or plain lyrics)
+- Better Lyrics Kugou (line-synced fallback)
+- lyrics.ovh (plain-text fallback)
 
-`https://qorvex-lyrics.victormanuelmartinezsendra0.workers.dev`
-
-## Sources and selection
-
-Fast stage (parallel):
-1. Better Lyrics QQ / QRC (word timing)
-2. Better Lyrics TTML (syllable timing)
-3. LRCLIB (Lyricsfile word timing, then LRC/plain)
-
-Deep fallback (parallel if fast results are not sufficiently strong):
-1. Better Lyrics Kugou (line timing)
-2. LRCLIB search and candidate verification
-3. lyrics.ovh (plain text)
-
-Mochy understands inline word timestamps in angle brackets, line timestamps in square brackets, and plain lyrics. Its own provider selector ranks word-synced above line-synced above plain. Qorvex returns the strongest timing format it can find.
+Upstream availability and catalog coverage can change. No service can guarantee lyrics for every recording.
 
 ## Deploy
-
 Cloudflare Workers Builds:
-- Repository root: `/`
+- Root directory: `/`
 - Build command: leave empty
 - Deploy command: `npx wrangler deploy`
 
-Or locally:
-```sh
-npm install
-npm run deploy
-```
+The Worker name must remain `qorvex-lyrics` to match `wrangler.jsonc`.
 
-## Test
+## Test locally
+`npm install && npm test`
 
-```sh
-npm test
-```
-
-## Notes
-
-- Better Lyrics' QQ endpoint is word-timed and does not require an API key according to its current docs. TTML can require a key for uncached misses; cached results remain available. Kugou is line-synced.
-- LRCLIB is a community database. Its API asks clients to identify themselves and apply reasonable rate limits.
-- `lyrics.ovh` is only a plain-text fallback.
-- Coverage depends on upstream catalogs, availability, rate limits and the exact recording. No provider can guarantee lyrics for every song.
-- Word-level timestamps are returned only when an upstream source actually supplies them. Qorvex never fabricates word timings from plain text.
+## Endpoints
+- `/health`
+- `/manifest.json`
+- `/lyrics?title=Espresso&artist=Sabrina%20Carpenter`
